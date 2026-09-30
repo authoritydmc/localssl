@@ -1,0 +1,7 @@
+node_modules
+*.pem
+*.p12
+*.csr
+*.cnf
+certs
+.DS_Store
