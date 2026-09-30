@@ -1,6 +1,6 @@
 {
   "name": "@authoritydmc/localssl",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Zero-config multi-device local HTTPS proxy and certificate engine with sslip.io, Java PKCS12 / Python PEM generation, and mobile QR code pairing.",
   "main": "bin/localssl.js",
   "bin": {
@@ -32,6 +32,7 @@
   ],
   "dependencies": {
     "http-proxy": "^1.18.1",
+    "node-forge": "^1.4.0",
     "qrcode-terminal": "^0.12.0"
   }
 }

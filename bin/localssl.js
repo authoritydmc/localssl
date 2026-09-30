@@ -5,7 +5,8 @@ const path = require('path');
 const http = require('http');
 const https = require('https');
 const os = require('os');
-const { execSync } = require('child_process');
+const crypto = require('crypto');
+const forge = require('node-forge');
 const qrcode = require('qrcode-terminal');
 const httpProxy = require('http-proxy');
 
@@ -14,6 +15,10 @@ const ROOT_CA_DIR = path.join(HOME_DIR, '.localssl');
 const ROOT_CA_CERT = path.join(ROOT_CA_DIR, 'rootCA.pem');
 const ROOT_CA_KEY = path.join(ROOT_CA_DIR, 'rootCA-key.pem');
 
+function generateSerialNumber() {
+  return '01' + crypto.randomBytes(15).toString('hex');
+}
+
 function ensureRootCA() {
   if (!fs.existsSync(ROOT_CA_DIR)) {
     fs.mkdirSync(ROOT_CA_DIR, { recursive: true });
@@ -21,34 +26,41 @@ function ensureRootCA() {
 
   if (!fs.existsSync(ROOT_CA_CERT) || !fs.existsSync(ROOT_CA_KEY)) {
     console.log('⚡️ Initializing LocalSSL Root CA Authority...');
-    const cnf = path.join(ROOT_CA_DIR, 'rootCA.cnf');
-    fs.writeFileSync(
-      cnf,
-      `[req]
-distinguished_name = req_distinguished_name
-x509_extensions = v3_ca
-prompt = no
 
-[req_distinguished_name]
-CN = LocalSSL Development Root Authority
-O = LocalSSL Dev
-OU = Root Authority
+    const caKeyPair = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 4096,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
+    });
 
-[v3_ca]
-basicConstraints = critical, CA:TRUE
-keyUsage = critical, digitalSignature, cRLSign, keyCertSign
-subjectKeyIdentifier = hash
-authorityKeyIdentifier = keyid:always,issuer
-`
-    );
+    const caCert = forge.pki.createCertificate();
+    caCert.publicKey = forge.pki.publicKeyFromPem(caKeyPair.publicKey);
+    caCert.serialNumber = generateSerialNumber();
+    caCert.validity.notBefore = new Date();
+    caCert.validity.notAfter = new Date();
+    caCert.validity.notAfter.setFullYear(caCert.validity.notBefore.getFullYear() + 10);
 
-    execSync(
-      `openssl req -x509 -new -nodes -newkey rsa:4096 -keyout "${ROOT_CA_KEY}" -out "${ROOT_CA_CERT}" -days 3650 -config "${cnf}"`,
-      { stdio: 'inherit' }
-    );
-    try {
-      fs.unlinkSync(cnf);
-    } catch {}
+    const caAttrs = [
+      { name: 'commonName', value: 'LocalSSL Development Root Authority' },
+      { name: 'organizationName', value: 'LocalSSL Dev' },
+      { shortName: 'OU', value: 'Root Authority' },
+    ];
+    caCert.setSubject(caAttrs);
+    caCert.setIssuer(caAttrs);
+    caCert.setExtensions([
+      { name: 'basicConstraints', cA: true, critical: true },
+      { name: 'keyUsage', keyCertSign: true, cRLSign: true, digitalSignature: true, critical: true },
+      { name: 'subjectKeyIdentifier' },
+    ]);
+
+    const caPrivateKeyForge = forge.pki.privateKeyFromPem(caKeyPair.privateKey);
+    caCert.sign(caPrivateKeyForge, forge.md.sha256.create());
+
+    const caCertPem = forge.pki.certificateToPem(caCert);
+
+    fs.writeFileSync(ROOT_CA_KEY, caKeyPair.privateKey, { mode: 0o600 });
+    fs.writeFileSync(ROOT_CA_CERT, caCertPem);
+
     console.log(`✅ Root CA created at ${ROOT_CA_DIR}\n`);
   }
 }
@@ -73,68 +85,85 @@ function generateCertificates(lanIp, outDir) {
   }
 
   const sslipDomain = `${lanIp}.sslip.io`;
-  const cnfFile = path.join(outDir, 'openssl-san.cnf');
-  const serverKey = path.join(outDir, 'server-key.pem');
-  const serverCsr = path.join(outDir, 'server.csr');
-  const serverPem = path.join(outDir, 'server.pem');
-  const fullchain = path.join(outDir, 'fullchain.pem');
-  const keystoreP12 = path.join(outDir, 'keystore.p12');
+  const serverKeyPath = path.join(outDir, 'server-key.pem');
+  const serverPemPath = path.join(outDir, 'server.pem');
+  const fullchainPath = path.join(outDir, 'fullchain.pem');
+  const keystoreP12Path = path.join(outDir, 'keystore.p12');
 
-  fs.writeFileSync(
-    cnfFile,
-    `[req]
-distinguished_name = req_distinguished_name
-req_extensions = v3_req
-prompt = no
+  const caPrivateKeyPem = fs.readFileSync(ROOT_CA_KEY, 'utf8');
+  const caCertPem = fs.readFileSync(ROOT_CA_CERT, 'utf8');
+  const caPrivateKeyForge = forge.pki.privateKeyFromPem(caPrivateKeyPem);
+  const caCertForge = forge.pki.certificateFromPem(caCertPem);
 
-[req_distinguished_name]
-CN = ${sslipDomain}
-O = Local Development
-OU = Dev SSL
+  // Generate 2048-bit server key pair
+  const serverKeyPair = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
+  });
 
-[v3_req]
-basicConstraints = CA:FALSE
-keyUsage = critical, digitalSignature, keyEncipherment
-extendedKeyUsage = serverAuth, clientAuth
-subjectAltName = @alt_names
+  const serverCert = forge.pki.createCertificate();
+  serverCert.publicKey = forge.pki.publicKeyFromPem(serverKeyPair.publicKey);
+  serverCert.serialNumber = generateSerialNumber();
+  serverCert.validity.notBefore = new Date();
+  serverCert.validity.notAfter = new Date();
+  serverCert.validity.notAfter.setDate(serverCert.validity.notBefore.getDate() + 825);
 
-[alt_names]
-DNS.1 = localhost
-DNS.2 = ${sslipDomain}
-DNS.3 = *.${sslipDomain}
-DNS.4 = *.localhost
-IP.1 = 127.0.0.1
-IP.2 = ${lanIp}
-`
+  const serverAttrs = [
+    { name: 'commonName', value: sslipDomain },
+    { name: 'organizationName', value: 'Local Development' },
+    { shortName: 'OU', value: 'Dev SSL' },
+  ];
+  serverCert.setSubject(serverAttrs);
+  serverCert.setIssuer(caCertForge.subject.attributes);
+
+  const altNames = [
+    { type: 2, value: 'localhost' },
+    { type: 2, value: sslipDomain },
+    { type: 2, value: `*.${sslipDomain}` },
+    { type: 2, value: '*.localhost' },
+    { type: 7, ip: '127.0.0.1' },
+  ];
+  if (lanIp !== '127.0.0.1') {
+    altNames.push({ type: 7, ip: lanIp });
+  }
+
+  serverCert.setExtensions([
+    { name: 'basicConstraints', cA: false },
+    { name: 'keyUsage', digitalSignature: true, keyEncipherment: true, critical: true },
+    { name: 'extKeyUsage', serverAuth: true, clientAuth: true },
+    { name: 'subjectAltName', altNames },
+    { name: 'subjectKeyIdentifier' },
+  ]);
+
+  serverCert.sign(caPrivateKeyForge, forge.md.sha256.create());
+
+  const serverCertPem = forge.pki.certificateToPem(serverCert);
+  const fullchainPem = `${serverCertPem}\n${caCertPem}`;
+
+  fs.writeFileSync(serverKeyPath, serverKeyPair.privateKey, { mode: 0o600 });
+  fs.writeFileSync(serverPemPath, serverCertPem);
+  fs.writeFileSync(fullchainPath, fullchainPem);
+
+  // Generate Java PKCS12 keystore
+  const serverKeyForge = forge.pki.privateKeyFromPem(serverKeyPair.privateKey);
+  const p12Asn1 = forge.pkcs12.toPkcs12Asn1(
+    serverKeyForge,
+    [serverCert, caCertForge],
+    'changeit',
+    { friendlyName: 'localssl', generateLocalKeyId: true }
   );
+  const p12Der = forge.asn1.toDer(p12Asn1).getBytes();
+  fs.writeFileSync(keystoreP12Path, Buffer.from(p12Der, 'binary'));
 
-  execSync(
-    `openssl req -new -newkey rsa:2048 -nodes -keyout "${serverKey}" -out "${serverCsr}" -config "${cnfFile}"`,
-    { stdio: 'inherit' }
-  );
-
-  execSync(
-    `openssl x509 -req -in "${serverCsr}" -CA "${ROOT_CA_CERT}" -CAkey "${ROOT_CA_KEY}" -CAcreateserial -out "${serverPem}" -days 825 -sha256 -extfile "${cnfFile}" -extensions v3_req`,
-    { stdio: 'inherit' }
-  );
-
-  // Combine fullchain
-  const certContent = fs.readFileSync(serverPem);
-  const rootContent = fs.readFileSync(ROOT_CA_CERT);
-  fs.writeFileSync(fullchain, Buffer.concat([certContent, rootContent]));
-
-  // Java PKCS12 keystore
-  execSync(
-    `openssl pkcs12 -export -in "${serverPem}" -inkey "${serverKey}" -out "${keystoreP12}" -name localssl -password pass:changeit`,
-    { stdio: 'inherit' }
-  );
-
-  try {
-    fs.unlinkSync(serverCsr);
-    fs.unlinkSync(cnfFile);
-  } catch {}
-
-  return { serverPem, serverKey, fullchain, keystoreP12, outDir, sslipDomain };
+  return {
+    serverPem: serverPemPath,
+    serverKey: serverKeyPath,
+    fullchain: fullchainPath,
+    keystoreP12: keystoreP12Path,
+    outDir,
+    sslipDomain,
+  };
 }
 
 const args = process.argv.slice(2);
