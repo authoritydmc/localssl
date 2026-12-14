@@ -8,7 +8,7 @@ const os = require('os');
 const crypto = require('crypto');
 const forge = require('node-forge');
 const qrcode = require('qrcode-terminal');
-const httpProxy = require('http-proxy');
+const net = require('net');
 
 const HOME_DIR = os.homedir();
 const ROOT_CA_DIR = path.join(HOME_DIR, '.localssl');
@@ -247,32 +247,71 @@ if (command === 'init') {
   const certDir = path.join(ROOT_CA_DIR, 'certs');
   const certs = generateCertificates(lanIp, certDir);
 
-  const proxy = httpProxy.createProxyServer({
-    target: `http://127.0.0.1:${targetPort}`,
-    ws: true,
-    xfwd: true,
-  });
-
-  proxy.on('error', (err, req, res) => {
-    if (res && res.writeHead) {
+  // Built-in HTTP/WebSocket forwarding to the local dev server
+  // (replaces the unmaintained http-proxy dependency).
+  const proxyErrorBody = `Proxy Error: Could not connect to http://127.0.0.1:${targetPort}. Make sure your dev server is running!`;
+  const handleProxyError = (res) => {
+    if (res && !res.headersSent && res.writeHead) {
       res.writeHead(502, { 'Content-Type': 'text/plain' });
-      res.end(`Proxy Error: Could not connect to http://127.0.0.1:${targetPort}. Make sure your dev server is running!`);
+      res.end(proxyErrorBody);
+    } else if (res && res.destroy) {
+      res.destroy();
     }
-  });
+  };
+  const forwardedHeaders = (req) => {
+    const headers = { ...req.headers };
+    const remote = (req.socket && req.socket.remoteAddress) || '';
+    const priorFor = req.headers['x-forwarded-for'];
+    headers['x-forwarded-for'] = priorFor ? `${priorFor}, ${remote}` : remote;
+    headers['x-forwarded-host'] = req.headers.host || '';
+    headers['x-forwarded-proto'] = 'https';
+    headers['x-forwarded-port'] = String(httpsPort);
+    return headers;
+  };
+  const proxyWeb = (req, res) => {
+    const proxyReq = http.request(
+      { host: '127.0.0.1', port: targetPort, method: req.method, path: req.url, headers: forwardedHeaders(req) },
+      (proxyRes) => {
+        res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+        proxyRes.pipe(res);
+      }
+    );
+    proxyReq.on('error', () => handleProxyError(res));
+    req.pipe(proxyReq);
+  };
+  const proxyWs = (req, socket, head) => {
+    const upstream = net.connect(targetPort, '127.0.0.1', () => {
+      const lines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
+      for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
+        const name = req.rawHeaders[i];
+        if (/^x-forwarded-/i.test(name)) continue; // re-added below
+        lines.push(`${name}: ${req.rawHeaders[i + 1]}`);
+      }
+      const remote = socket.remoteAddress || '';
+      const priorFor = req.headers['x-forwarded-for'];
+      lines.push(`X-Forwarded-For: ${priorFor ? `${priorFor}, ${remote}` : remote}`);
+      lines.push(`X-Forwarded-Host: ${req.headers.host || ''}`);
+      lines.push('X-Forwarded-Proto: https');
+      lines.push(`X-Forwarded-Port: ${httpsPort}`);
+      lines.push('', '');
+      upstream.write(lines.join('\r\n'));
+      if (head && head.length) upstream.write(head);
+      upstream.pipe(socket);
+      socket.pipe(upstream);
+    });
+    upstream.on('error', () => socket.destroy());
+    socket.on('error', () => upstream.destroy());
+  };
 
   const server = https.createServer(
     {
       key: fs.readFileSync(certs.serverKey),
       cert: fs.readFileSync(certs.fullchain),
     },
-    (req, res) => {
-      proxy.web(req, res);
-    }
+    proxyWeb
   );
 
-  server.on('upgrade', (req, socket, head) => {
-    proxy.ws(req, socket, head);
-  });
+  server.on('upgrade', proxyWs);
 
   server.listen(httpsPort, '0.0.0.0', () => {
     const desktopUrl = `https://localhost:${httpsPort}`;
